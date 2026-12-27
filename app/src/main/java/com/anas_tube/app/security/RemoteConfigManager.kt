@@ -14,18 +14,15 @@ import java.util.concurrent.TimeUnit
 
 data class SecurityBundle(
     val activeHosts: List<String> = DEFAULT_HOSTS,
-    val streamReferer: String = "https://h5.aoneroom.com",
+    val streamReferer: String = "https://www.youtube.com/",
     val apiVersionCode: String = "102",
     val userAgentFormat: String = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36"
 ) {
     companion object {
         val DEFAULT_HOSTS = listOf(
-            "https://api4.aoneroom.com",
-            "https://api4sg.aoneroom.com",
-            "https://api6.aoneroom.com",
-            "https://api5.aoneroom.com",
-            "https://api3.aoneroom.com",
-            "https://api.inmoviebox.com"
+            "https://api.piped.private.coffee",
+            "https://yewtu.be",
+            "https://pipedapi.kavin.rocks"
         )
     }
 }

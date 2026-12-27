@@ -268,38 +268,48 @@ fun DetailScreen(
         }
 
         if (item.mediaType == MediaType.SERIES || item.seasons.isNotEmpty()) {
+            val isRelatedVideos = item.seasons.size == 1 &&
+                item.seasons.firstOrNull()?.episodes?.firstOrNull()?.description?.isNotBlank() == true
             item {
                 Column(modifier = Modifier.padding(top = 20.dp, start = 16.dp, end = 16.dp)) {
                     Text(
-                        text = "Episodes • ${item.seasonsCount} Seasons",
+                        text = if (isRelatedVideos) "Up Next & Related Videos" else "Episodes • ${item.seasonsCount} Seasons",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val seasonNums = if (item.seasons.isNotEmpty()) {
-                            item.seasons.map { it.seasonNumber }
-                        } else {
-                            (1..item.seasonsCount.coerceAtLeast(1)).toList()
-                        }
-                        items(seasonNums) { sNum ->
-                            FilterChip(
-                                selected = selectedSeason == sNum,
-                                onClick = { selectedSeason = sNum },
-                                label = { Text("Season $sNum") }
-                            )
+                    if (!isRelatedVideos) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val seasonNums = if (item.seasons.isNotEmpty()) {
+                                item.seasons.map { it.seasonNumber }
+                            } else {
+                                (1..item.seasonsCount.coerceAtLeast(1)).toList()
+                            }
+                            items(seasonNums) { sNum ->
+                                FilterChip(
+                                    selected = selectedSeason == sNum,
+                                    onClick = { selectedSeason = sNum },
+                                    label = { Text("Season $sNum") }
+                                )
+                            }
                         }
                     }
                 }
             }
 
             val episodes = currentSeasonInfo?.episodes.orEmpty()
-            items(episodes, key = { "s${it.seasonNumber}_e${it.episodeNumber}" }) { ep ->
+            items(episodes, key = { "s${it.seasonNumber}_e${it.episodeNumber}_${it.description}" }) { ep ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clickable { onPlayClick(ep.seasonNumber, ep.episodeNumber) },
+                        .clickable {
+                            if (ep.description.isNotBlank()) {
+                                onPlayClick(-1, ep.episodeNumber)
+                            } else {
+                                onPlayClick(ep.seasonNumber, ep.episodeNumber)
+                            }
+                        },
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = SlateSurface)
                 ) {
@@ -316,16 +326,17 @@ fun DetailScreen(
                                 .background(SlateSurfaceVariant),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Play Episode", tint = CrimsonPrimary)
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = CrimsonPrimary)
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "EP ${ep.episodeNumber} • ${ep.title}",
-                                style = MaterialTheme.typography.titleMedium
+                                text = if (ep.description.isNotBlank()) ep.title else "EP ${ep.episodeNumber} • ${ep.title}",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 2
                             )
                             Text(
-                                text = "${ep.duration} • 4K Ultra HD",
+                                text = ep.duration,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )

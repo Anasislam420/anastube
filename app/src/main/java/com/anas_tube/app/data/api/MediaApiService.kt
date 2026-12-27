@@ -1,7 +1,6 @@
 package com.anas_tube.app.data.api
 
 import com.anas_tube.app.data.prefs.SecurePreferences
-import com.anas_tube.app.model.DubTrack
 import com.anas_tube.app.model.EpisodeItem
 import com.anas_tube.app.model.HomepageFeed
 import com.anas_tube.app.model.MediaItem
@@ -16,11 +15,12 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -37,113 +37,168 @@ class MediaApiService(
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private fun getSessionToken(): String {
-        val expiry = prefs.sessionVault.getLong(KEY_EXPIRY_MS, 0L)
-        if (System.currentTimeMillis() > expiry) return ""
-        return prefs.sessionVault.getString(KEY_TOKEN, "").orEmpty()
+    private fun isInvidiousHost(host: String): Boolean {
+        return host.contains("yewtu.be", ignoreCase = true) ||
+            host.contains("invidious", ignoreCase = true) ||
+            host.contains("inv.", ignoreCase = true)
     }
 
-    private fun saveSessionToken(token: String) {
-        if (token.isBlank()) return
-        prefs.sessionVault.edit()
-            .putString(KEY_TOKEN, token)
-            .putLong(KEY_EXPIRY_MS, System.currentTimeMillis() + 6 * 3600_000L)
-            .apply()
-    }
-
-    private suspend fun executeRequest(
-        path: String,
-        method: String = "GET",
-        jsonBody: String? = null
-    ): Result<String> = withContext(Dispatchers.IO) {
+    private suspend fun executeWithRotation(
+        pipedPath: String,
+        invidiousPath: String
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         val bundle = remoteConfigManager.currentBundle
         val hosts = bundle.activeHosts.ifEmpty {
             return@withContext Result.failure(IllegalStateException("No host endpoints available."))
         }
 
         var lastError: Throwable? = null
-        val totalAttempts = hosts.size
 
-        repeat(totalAttempts) { attempt ->
+        repeat(hosts.size) { attempt ->
             val idx = Math.floorMod(hostIndex.get() + attempt, hosts.size)
             val baseHost = hosts[idx].trimEnd('/')
-            val url = "$baseHost$path"
+            val isInv = isInvidiousHost(baseHost)
+            val url = "$baseHost${if (isInv) invidiousPath else pipedPath}"
             val identity = identityManager.getOrCreateIdentity()
-            val token = getSessionToken()
 
-            val reqBuilder = Request.Builder()
+            val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", bundle.userAgentFormat)
-                .header("Referer", bundle.streamReferer)
                 .header("Accept", "application/json")
-                .header("X-Client-Model", identity.profile.model)
-                .header("X-Client-Brand", identity.profile.brand)
-                .header("X-Client-OS", identity.profile.osVersion)
                 .header("X-Device-Id", identity.deviceId)
                 .header("X-Forwarded-For", identity.spoofedIp)
-
-            if (token.isNotBlank()) {
-                reqBuilder.header("x-user", "token=$token")
-            }
-
-            if (method == "POST") {
-                val body = (jsonBody ?: "{}").toRequestBody("application/json; charset=utf-8".toMediaType())
-                reqBuilder.post(body)
-            } else {
-                reqBuilder.get()
-            }
+                .get()
+                .build()
 
             try {
-                client.newCall(reqBuilder.build()).execute().use { resp ->
-                    resp.header("x-user")?.let { headerVal ->
-                        val parsed = headerVal.substringAfter("token=", "").substringBefore(";").trim()
-                        if (parsed.isNotBlank()) saveSessionToken(parsed)
-                    }
-
+                client.newCall(request).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        hostIndex.set(idx)
                         val bodyStr = resp.body?.string().orEmpty()
-                        return@withContext Result.success(bodyStr)
+                        if (bodyStr.isNotBlank() && (bodyStr.trimStart().startsWith("{") || bodyStr.trimStart().startsWith("["))) {
+                            hostIndex.set(idx)
+                            return@withContext Result.success(baseHost to bodyStr)
+                        }
                     }
-
-                    if (resp.code == 406 || resp.code == 401 || resp.code == 403 || resp.code >= 500) {
+                    if (resp.code == 403 || resp.code == 406 || resp.code == 429 || resp.code >= 500) {
                         identityManager.rotateIdentity()
-                        lastError = IllegalStateException("HTTP ${resp.code} on $baseHost")
-                    } else {
-                        return@withContext Result.failure(IllegalStateException("HTTP ${resp.code}"))
                     }
+                    lastError = IllegalStateException("HTTP ${resp.code} on $baseHost")
                 }
             } catch (t: Throwable) {
                 lastError = t
             }
         }
 
-        Result.failure(lastError ?: IllegalStateException("All hosts failed"))
+        Result.failure(lastError ?: IllegalStateException("All YouTube API hosts failed"))
     }
 
-    suspend fun getHomepageFeed(page: Int = 1): Result<HomepageFeed> {
-        val rawResult = executeRequest("/wefeed-mobile-bff/tab-operating?page=$page")
-        return rawResult.map { raw ->
-            parseHomepageFeed(raw)
+    suspend fun getHomepageFeed(page: Int = 1): Result<HomepageFeed> = coroutineScope {
+        val trendingDeferred = async {
+            executeWithRotation(
+                pipedPath = "/trending?region=BD",
+                invidiousPath = "/api/v1/trending?region=BD"
+            )
         }
+        val musicDeferred = async { search("Trending Music", 1) }
+        val moviesDeferred = async { search("Full Movie Hindi", 1) }
+        val techDeferred = async { search("Tech Review", 1) }
+
+        val trendingRes = trendingDeferred.await()
+        if (trendingRes.isFailure) {
+            return@coroutineScope Result.failure(
+                trendingRes.exceptionOrNull() ?: IllegalStateException("Failed to load trending")
+            )
+        }
+
+        val (host, raw) = trendingRes.getOrThrow()
+        val trendingItems = parseVideoArray(raw, isInvidiousHost(host))
+
+        val banners = trendingItems.take(6)
+        val sections = mutableListOf<TabSection>()
+
+        if (trendingItems.isNotEmpty()) {
+            sections.add(TabSection(id = "trending", title = "Trending Now", items = trendingItems))
+        }
+        musicDeferred.await().getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+            sections.add(TabSection(id = "music", title = "Trending Music", items = it))
+        }
+        moviesDeferred.await().getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+            sections.add(TabSection(id = "movies", title = "Movies & Trailers", items = it))
+        }
+        techDeferred.await().getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+            sections.add(TabSection(id = "tech", title = "Tech & Shorts", items = it))
+        }
+
+        Result.success(HomepageFeed(banners = banners, sections = sections))
     }
 
     suspend fun search(query: String, page: Int = 1): Result<List<MediaItem>> {
-        val payload = gson.toJson(mapOf("keyword" to query, "page" to page, "perPage" to 24))
-        val rawResult = executeRequest(
-            path = "/wefeed-mobile-bff/subject-api/search",
-            method = "POST",
-            jsonBody = payload
+        val encoded = withContext(Dispatchers.IO) {
+            URLEncoder.encode(query, "UTF-8")
+        }
+        val res = executeWithRotation(
+            pipedPath = "/search?q=$encoded&filter=all",
+            invidiousPath = "/api/v1/search?q=$encoded&page=$page&type=video"
         )
-        return rawResult.map { raw ->
-            parseMediaListFromResponse(raw)
+        return res.map { (host, raw) ->
+            if (isInvidiousHost(host)) {
+                parseVideoArray(raw, isInvidious = true)
+            } else {
+                val root = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                val arr = root?.getAsJsonArray("items") ?: JsonArray()
+                parseVideoArrayElement(arr, isInvidious = false)
+            }
         }
     }
 
     suspend fun getDetails(item: MediaItem): Result<MediaItem> {
-        val rawResult = executeRequest("/wefeed-mobile-bff/subject-api/season-info?subjectId=${item.id}")
-        return rawResult.map { raw ->
-            parseSeasonDetails(item, raw)
+        val res = executeWithRotation(
+            pipedPath = "/streams/${item.id}",
+            invidiousPath = "/api/v1/videos/${item.id}"
+        )
+        return res.map { (host, raw) ->
+            val obj = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                ?: return@map item
+            val isInv = isInvidiousHost(host)
+
+            val title = obj.get("title")?.asStringOrNull() ?: item.title
+            val desc = obj.get("description")?.asStringOrNull() ?: item.description
+            val uploader = obj.get("uploader")?.asStringOrNull()
+                ?: obj.get("author")?.asStringOrNull()
+                ?: item.language
+            val durationSec = obj.get("duration")?.asLongOrNull() ?: obj.get("lengthSeconds")?.asLongOrNull() ?: 0L
+            val thumb = obj.get("thumbnailUrl")?.asStringOrNull() ?: item.backdropUrl ?: item.posterUrl
+
+            val relatedArr = if (isInv) {
+                obj.getAsJsonArray("recommendedVideos")
+            } else {
+                obj.getAsJsonArray("relatedStreams")
+            } ?: JsonArray()
+
+            val relatedEpisodes = parseVideoArrayElement(relatedArr, isInv).mapIndexed { idx, rel ->
+                EpisodeItem(
+                    episodeNumber = idx + 1,
+                    seasonNumber = 1,
+                    title = rel.title,
+                    duration = rel.duration ?: "Video",
+                    description = rel.id,
+                    posterUrl = rel.posterUrl
+                )
+            }
+
+            item.copy(
+                title = title,
+                description = desc.replace(Regex("<[^>]*>"), " ").trim(),
+                backdropUrl = thumb,
+                posterUrl = item.posterUrl ?: thumb,
+                duration = formatDuration(durationSec) ?: item.duration,
+                language = uploader,
+                mediaType = if (relatedEpisodes.isNotEmpty()) MediaType.SERIES else item.mediaType,
+                seasonsCount = 1,
+                seasons = if (relatedEpisodes.isNotEmpty()) {
+                    listOf(SeasonInfo(seasonNumber = 1, episodeCount = relatedEpisodes.size, episodes = relatedEpisodes))
+                } else emptyList()
+            )
         }
     }
 
@@ -153,174 +208,154 @@ class MediaApiService(
         episode: Int = 1
     ): Result<List<StreamSource>> {
         val bundle = remoteConfigManager.currentBundle
-        val rawResult = executeRequest(
-            "/wefeed-mobile-bff/subject-api/play-info?subjectId=$subjectId&se=$season&ep=$episode"
+        val res = executeWithRotation(
+            pipedPath = "/streams/$subjectId",
+            invidiousPath = "/api/v1/videos/$subjectId"
         )
-        return rawResult.map { raw ->
-            parseStreamSources(raw, bundle.streamReferer, bundle.userAgentFormat)
-        }
-    }
+        return res.map { (host, raw) ->
+            val obj = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                ?: return@map emptyList()
+            val sources = mutableListOf<StreamSource>()
 
-    private fun parseHomepageFeed(raw: String): HomepageFeed {
-        val root = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
-            ?: return HomepageFeed()
-        val data = root.getAsJsonObject("data") ?: root
-        val operatingList = data.getAsJsonArray("operatingList") ?: JsonArray()
-
-        val banners = mutableListOf<MediaItem>()
-        val sections = mutableListOf<TabSection>()
-
-        operatingList.forEachIndexed { idx, el ->
-            val obj = el.asJsonObjectOrNull() ?: return@forEachIndexed
-            val type = obj.get("type")?.asString.orEmpty()
-            val title = obj.get("title")?.asString?.trim().orEmpty()
-
-            if (type == "BANNER") {
-                val bannerItems = obj.getAsJsonObject("banner")?.getAsJsonArray("items")
-                    ?: obj.getAsJsonArray("items")
-                    ?: JsonArray()
-                bannerItems.forEach { bEl ->
-                    val bObj = bEl.asJsonObjectOrNull() ?: return@forEach
-                    val subj = bObj.getAsJsonObject("subject") ?: bObj
-                    parseSubject(subj)?.let { banners.add(it) }
+            if (isInvidiousHost(host)) {
+                obj.get("hlsUrl")?.asStringOrNull()?.let { hls ->
+                    sources.add(
+                        StreamSource(
+                            url = hls,
+                            quality = "Auto (HLS)",
+                            resolution = 1080,
+                            codecName = "HLS",
+                            userAgent = bundle.userAgentFormat,
+                            isHls = true
+                        )
+                    )
+                }
+                obj.getAsJsonArray("formatStreams")?.forEach { el ->
+                    val f = el.asJsonObjectOrNull() ?: return@forEach
+                    val url = f.get("url")?.asStringOrNull() ?: return@forEach
+                    val qualityLabel = f.get("qualityLabel")?.asStringOrNull() ?: "720p"
+                    val resInt = qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 720
+                    sources.add(
+                        StreamSource(
+                            url = url,
+                            quality = qualityLabel,
+                            resolution = resInt,
+                            codecName = "MP4",
+                            userAgent = bundle.userAgentFormat
+                        )
+                    )
                 }
             } else {
-                val subjects = obj.getAsJsonArray("subjects")
-                    ?: obj.getAsJsonObject("customData")?.getAsJsonArray("items")
-                    ?: JsonArray()
-                val items = subjects.mapNotNull { sEl ->
-                    val sObj = sEl.asJsonObjectOrNull() ?: return@mapNotNull null
-                    parseSubject(sObj.getAsJsonObject("subject") ?: sObj)
+                obj.get("hls")?.asStringOrNull()?.takeIf { it.isNotBlank() }?.let { hls ->
+                    sources.add(
+                        StreamSource(
+                            url = hls,
+                            quality = "Auto (HLS)",
+                            resolution = 1080,
+                            codecName = "HLS",
+                            userAgent = bundle.userAgentFormat,
+                            isHls = true
+                        )
+                    )
                 }
-                if (items.isNotEmpty()) {
-                    sections.add(
-                        TabSection(
-                            id = obj.get("id")?.asString ?: "sec_$idx",
-                            title = title.ifBlank { "Featured" },
-                            items = items
+                obj.getAsJsonArray("videoStreams")?.forEach { el ->
+                    val v = el.asJsonObjectOrNull() ?: return@forEach
+                    val videoOnly = v.get("videoOnly")?.asBooleanOrNull() ?: false
+                    if (videoOnly) return@forEach
+                    val url = v.get("url")?.asStringOrNull() ?: return@forEach
+                    val quality = v.get("quality")?.asStringOrNull() ?: "720p"
+                    val format = v.get("format")?.asStringOrNull() ?: "MP4"
+                    val resInt = quality.filter { it.isDigit() }.toIntOrNull() ?: 720
+                    sources.add(
+                        StreamSource(
+                            url = url,
+                            quality = quality,
+                            resolution = resInt,
+                            codecName = format,
+                            userAgent = bundle.userAgentFormat,
+                            isHls = format.equals("HLS", ignoreCase = true) || url.contains(".m3u8", true)
                         )
                     )
                 }
             }
-        }
 
-        return HomepageFeed(banners = banners, sections = sections)
+            sources.sortedByDescending { it.resolution }
+        }
     }
 
-    private fun parseMediaListFromResponse(raw: String): List<MediaItem> {
-        val root = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull() ?: return emptyList()
-        val data = root.getAsJsonObject("data") ?: root
-        val itemsArr = data.getAsJsonArray("items")
-            ?: data.getAsJsonArray("subjects")
-            ?: data.getAsJsonArray("results")
-            ?: JsonArray()
-        return itemsArr.mapNotNull { el ->
+    private fun parseVideoArray(raw: String, isInvidious: Boolean): List<MediaItem> {
+        val arr = runCatching { gson.fromJson(raw, JsonArray::class.java) }.getOrNull() ?: return emptyList()
+        return parseVideoArrayElement(arr, isInvidious)
+    }
+
+    private fun parseVideoArrayElement(arr: JsonArray, isInvidious: Boolean): List<MediaItem> {
+        return arr.mapNotNull { el ->
             val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
-            parseSubject(obj.getAsJsonObject("subject") ?: obj)
-        }
-    }
-
-    private fun parseSeasonDetails(baseItem: MediaItem, raw: String): MediaItem {
-        val root = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull() ?: return baseItem
-        val data = root.getAsJsonObject("data") ?: root
-        val seasonsArr = data.getAsJsonArray("seasons") ?: JsonArray()
-        val seasons = seasonsArr.mapIndexed { idx, el ->
-            val obj = el.asJsonObjectOrNull() ?: return@mapIndexed null
-            val seNum = obj.get("se")?.asInt ?: obj.get("seNum")?.asInt ?: (idx + 1)
-            val maxEp = obj.get("maxEp")?.asInt ?: 1
-            val epList = (1..maxEp.coerceAtLeast(1)).map { epNum ->
-                EpisodeItem(
-                    episodeNumber = epNum,
-                    seasonNumber = seNum,
-                    title = "Episode $epNum"
-                )
+            if (!isInvidious) {
+                val type = obj.get("type")?.asStringOrNull()
+                if (type != null && type != "stream") return@mapNotNull null
             }
-            SeasonInfo(seasonNumber = seNum, episodeCount = maxEp, episodes = epList)
-        }.filterNotNull()
 
-        val dubsArr = data.getAsJsonArray("dubs") ?: JsonArray()
-        val dubs = dubsArr.mapNotNull { el ->
-            val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
-            val sid = obj.get("subjectId")?.asString ?: return@mapNotNull null
-            val lanName = obj.get("lanName")?.asString ?: "Original"
-            val lanCode = obj.get("lanCode")?.asString ?: ""
-            DubTrack(sid, lanName, lanCode, lanCode.equals("orig", true))
-        }
+            val videoId = if (isInvidious) {
+                obj.get("videoId")?.asStringOrNull()
+            } else {
+                obj.get("url")?.asStringOrNull()?.substringAfter("v=")?.substringBefore("&")
+            } ?: return@mapNotNull null
 
-        return baseItem.copy(
-            seasons = seasons.ifEmpty { baseItem.seasons },
-            seasonsCount = seasons.size.coerceAtLeast(baseItem.seasonsCount),
-            dubs = dubs.ifEmpty { baseItem.dubs }
-        )
-    }
+            val title = obj.get("title")?.asStringOrNull()?.trim().orEmpty()
+            if (title.isBlank()) return@mapNotNull null
 
-    private fun parseStreamSources(raw: String, referer: String, userAgent: String): List<StreamSource> {
-        val root = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull() ?: return emptyList()
-        val data = root.getAsJsonObject("data") ?: root
-        val list = data.getAsJsonArray("streams")
-            ?: data.getAsJsonArray("list")
-            ?: JsonArray()
+            val thumb = if (isInvidious) {
+                obj.getAsJsonArray("videoThumbnails")?.firstOrNull()?.asJsonObjectOrNull()?.get("url")?.asStringOrNull()
+                    ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+            } else {
+                obj.get("thumbnail")?.asStringOrNull() ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+            }
 
-        return list.mapNotNull { el ->
-            val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
-            val url = obj.get("url")?.asString?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val res = obj.get("resolutions")?.asInt ?: obj.get("resolution")?.asInt ?: 720
-            val quality = obj.get("quality")?.asString ?: "${res}p"
-            val codec = obj.get("codecName")?.asString ?: "H.264"
-            val size = obj.get("size")?.asLong ?: 0L
-            StreamSource(
-                url = url,
-                quality = quality,
-                resolution = res,
-                codecName = codec,
-                sizeBytes = size,
-                referer = referer,
-                userAgent = userAgent,
-                isHls = url.contains(".m3u8", ignoreCase = true),
-                isDash = url.contains(".mpd", ignoreCase = true)
+            val uploader = if (isInvidious) {
+                obj.get("author")?.asStringOrNull() ?: "YouTube"
+            } else {
+                obj.get("uploaderName")?.asStringOrNull() ?: "YouTube"
+            }
+
+            val durSec = if (isInvidious) {
+                obj.get("lengthSeconds")?.asLongOrNull() ?: 0L
+            } else {
+                obj.get("duration")?.asLongOrNull() ?: 0L
+            }
+
+            val views = obj.get("views")?.asLongOrNull() ?: obj.get("viewCount")?.asLongOrNull() ?: 0L
+            val viewsText = if (views > 0) formatViews(views) else ""
+
+            MediaItem(
+                id = videoId,
+                title = title,
+                releaseYear = viewsText,
+                posterUrl = thumb,
+                backdropUrl = thumb,
+                description = obj.get("shortDescription")?.asStringOrNull() ?: "",
+                duration = formatDuration(durSec),
+                genres = listOfNotNull(uploader.takeIf { it.isNotBlank() }),
+                mediaType = MediaType.MOVIE,
+                language = uploader
             )
-        }.sortedByDescending { it.resolution }
+        }
     }
 
-    private fun parseSubject(obj: JsonObject): MediaItem? {
-        val id = obj.get("subjectId")?.asString ?: obj.get("id")?.asString ?: return null
-        val title = obj.get("title")?.asString?.trim().orEmpty()
-        if (title.isBlank()) return null
+    private fun formatDuration(seconds: Long): String? {
+        if (seconds <= 0L) return null
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+    }
 
-        val coverUrl = obj.getAsJsonObject("cover")?.get("url")?.asString
-            ?: obj.get("posterUrl")?.asString
-            ?: obj.get("cover")?.asStringOrNull()
-        val stillsUrl = obj.getAsJsonArray("stills")?.firstOrNull()?.asJsonObjectOrNull()?.get("url")?.asString
-            ?: obj.get("backdropUrl")?.asString
-            ?: coverUrl
-
-        val subjectType = obj.get("subjectType")?.asInt ?: 1
-        val mediaType = when (subjectType) {
-            2 -> MediaType.SERIES
-            else -> MediaType.MOVIE
+    private fun formatViews(views: Long): String {
+        return when {
+            views >= 1_000_000 -> String.format("%.1fM views", views / 1_000_000.0)
+            views >= 1_000 -> String.format("%.1fK views", views / 1_000.0)
+            else -> "$views views"
         }
-
-        val genres = obj.get("genre")?.asString
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?: emptyList()
-
-        return MediaItem(
-            id = id,
-            title = title,
-            releaseYear = obj.get("releaseDate")?.asString?.take(4) ?: "",
-            posterUrl = coverUrl,
-            backdropUrl = stillsUrl,
-            description = obj.get("description")?.asString ?: "",
-            imdbScore = obj.get("imdbRatingValue")?.asString ?: obj.get("imdbScore")?.asString,
-            duration = obj.get("duration")?.asString,
-            genres = genres,
-            mediaType = mediaType,
-            seasonsCount = obj.get("seasonsCount")?.asInt ?: 1,
-            language = obj.get("language")?.asString ?: obj.get("countryName")?.asString ?: "English",
-            restrictLevel = obj.get("restrictLevel")?.asInt ?: 0
-        )
     }
 
     private fun JsonElement?.asJsonObjectOrNull(): JsonObject? =
@@ -329,8 +364,9 @@ class MediaApiService(
     private fun JsonElement?.asStringOrNull(): String? =
         if (this != null && isJsonPrimitive) asString else null
 
-    companion object {
-        private const val KEY_TOKEN = "token"
-        private const val KEY_EXPIRY_MS = "expiry_ms"
-    }
+    private fun JsonElement?.asLongOrNull(): Long? =
+        if (this != null && isJsonPrimitive) runCatching { asLong }.getOrNull() else null
+
+    private fun JsonElement?.asBooleanOrNull(): Boolean? =
+        if (this != null && isJsonPrimitive) runCatching { asBoolean }.getOrNull() else null
 }

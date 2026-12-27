@@ -273,17 +273,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openPlayer(item: MediaItem, season: Int = 1, episode: Int = 1, localFilePath: String? = null) {
-        val route = AppScreen.Player(item, season, episode, localFilePath)
+        val targetItem = if (season == -1) {
+            val relEp = item.seasons.firstOrNull()?.episodes?.firstOrNull { it.episodeNumber == episode }
+            if (relEp != null && relEp.description.isNotBlank()) {
+                MediaItem(
+                    id = relEp.description,
+                    title = relEp.title,
+                    posterUrl = relEp.posterUrl ?: item.posterUrl,
+                    backdropUrl = relEp.posterUrl ?: item.backdropUrl,
+                    duration = relEp.duration
+                )
+            } else item
+        } else item
+
+        val route = AppScreen.Player(targetItem, season.coerceAtLeast(1), episode, localFilePath)
         _activePlayerRoute.value = route
-        _miniPlayerItem.value = item
+        _miniPlayerItem.value = targetItem
         _currentScreen.value = route
 
         viewModelScope.launch {
-            val savedPos = db.watchHistoryDao().getById(item.id)?.positionMs ?: 0L
+            val savedPos = db.watchHistoryDao().getById(targetItem.id)?.positionMs ?: 0L
             if (!localFilePath.isNullOrBlank()) {
                 playerController.playLocalFile(localFilePath, savedPos)
             } else {
-                apiService.getStreamSources(item.id, season, episode)
+                apiService.getStreamSources(targetItem.id, season.coerceAtLeast(1), episode)
                     .onSuccess { sources ->
                         playerController.playSources(sources, savedPos)
                     }
@@ -291,7 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         playerController.playSources(emptyList())
                     }
             }
-            recordHistory(item, savedPos, playerController.state.value.durationMs)
+            recordHistory(targetItem, savedPos, playerController.state.value.durationMs)
         }
     }
 
